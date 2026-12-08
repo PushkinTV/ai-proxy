@@ -1,0 +1,25 @@
+# Local secrets, presets, and ready builds with embedded credentials
+presets/*
+!presets/example.json
+src/preset.dat
+Для_передачи_готовая/
+Для_передачи/
+
+# Build artifacts and dependencies
+.build-deps/
+src/build/
+src/dist/
+src/build_preset/
+src/dist_preset/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Backups, old experiments, screenshots, shortcuts, logs
+backups/
+_старое_GPT/
+Скриншоты/
+*.lnk
+*.log
+*.bak
+*.orig

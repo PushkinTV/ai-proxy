@@ -1,0 +1,8 @@
+{
+  "proxies": [
+    {"name": "Сервер", "proxy": "socks5://login:password@203.0.113.20:1080"},
+    {"name": "США", "installed": "США"}
+  ],
+  "routes": {"claude": "США", "chatgpt": "Сервер", "custom": "Сервер"},
+  "on": ["claude", "chatgpt"]
+}
