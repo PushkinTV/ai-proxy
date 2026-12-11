@@ -1,0 +1,2 @@
+# Runtime decoder used by the CLI compatibility analyzer; included in the EXE.
+capstone==5.0.3

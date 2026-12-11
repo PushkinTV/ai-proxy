@@ -5,6 +5,7 @@ agpatch 1.2.0 handles PersonalAuthValidator.Validate. New agy also calls
 checkFreeTierEligibility during onboarding. Ignore only a free-tier entry with
 reason code 3 (UNSUPPORTED_LOCATION); all other entries and errors retain their
 original control flow. Find the Go function by name, never by a version's offset.
+Supports the legacy loop and the selected-tier gate introduced in CLI 1.5.28.
 Fail closed if its exact code shape and non-null guards no longer match.
 """
 import mmap
@@ -16,6 +17,8 @@ ORIGINAL = bytes.fromhex("4885d2740a488b7210488b7a18eb0abf00000000be00000000")
 TIER = bytes.fromhex("807e08720f85")
 GUARD = bytes.fromhex("4885d2740a488b7220488b7a28eb0431ff31f64883ff090f85")
 WORD = bytes.fromhex("48bf667265652d7469650f1f0048393e0f85")
+SELECTED_STOCK = bytes.fromhex("837e0800660f1f4400000f85")
+SELECTED_PATCHED = bytes.fromhex("837e08030f84")
 
 
 def _function(data):
@@ -77,12 +80,62 @@ def _payload(site, again):
             bytes.fromhex("488b7210488b7a18eb05") + b"\x90"*5)
 
 
-def inspect_bytes(data):
+def _selected_payload(site, nil_return, other_error):
+    # rsi is the non-null selected IneligibleTier. Only reason 3 returns nil;
+    # all other codes keep the original cmp(reason, 0) and error branch.
+    # Reuse six NOP bytes and encode mov rsi,[rsp+0x120] as [rbp+0x10].
+    # rbp == rsp+0x110 is verified below; no stack or Go metadata changes.
+    return (SELECTED_PATCHED + struct.pack("<i", nil_return-(site+10)) +
+            bytes.fromhex("837e08000f85") + struct.pack("<i", other_error-(site+20)) +
+            bytes.fromhex("488b7510"))
+
+
+def _inspect_selected(data, start, end):
+    code = data[start:end]
+    if code[0x12:0x1d] != bytes.fromhex("554889e54881ec10010000"):
+        raise ValueError("unknown selected-tier stack frame")
+    matches = []
+    for state, prefix in (("stock", SELECTED_STOCK), ("patched", SELECTED_PATCHED)):
+        pos = code.find(prefix)
+        if pos >= 0:
+            if code.find(prefix, pos+1) >= 0:
+                raise ValueError("ambiguous selected-tier test")
+            matches.append((state, start+pos))
+    if len(matches) != 1:
+        raise ValueError("unknown tier test")
+    state, site = matches[0]
+    if data[site-8:site] != bytes.fromhex("488bb424a0000000"):
+        raise ValueError("unknown selected-tier pointer")
+    if data[site+24:site+27] != bytes.fromhex("4885f6"):
+        raise ValueError("unknown selected-tier continuation")
+    guard = code.find(bytes.fromhex("4885d20f84"))
+    if guard < 0 or code.find(bytes.fromhex("4885d20f84"), guard+1) >= 0:
+        raise ValueError("unknown selected-tier null guard")
+    guard += start
+    if not guard+17 < site or data[guard+9:guard+17] != bytes.fromhex("48899424a0000000"):
+        raise ValueError("unknown selected-tier storage")
+    nil_return = guard+9+struct.unpack_from("<i", data, guard+5)[0]
+    if not start <= nil_return < end-3 or data[nil_return:nil_return+4] != bytes.fromhex("31c0c9c3"):
+        raise ValueError("unknown selected-tier return")
+    branch_end, disp = (16, 12) if state == "stock" else (20, 16)
+    other_error = site+branch_end+struct.unpack_from("<i", data, site+disp)[0]
+    if not start <= other_error < end-5 or data[other_error:other_error+6] != bytes.fromhex("31f631ffeb0a"):
+        raise ValueError("unknown selected-tier error branch")
+    original = SELECTED_STOCK+struct.pack("<i", other_error-(site+16))+bytes.fromhex("488bb42420010000")
+    payload = _selected_payload(site, nil_return, other_error)
+    if data[site:site+24] != (original if state == "stock" else payload):
+        raise ValueError("unknown selected-tier instructions")
+    return {"state": state, "site": site, "payload": payload, "recipe": "selected-tier-1.5.28"}
+
+
+def _inspect_known_bytes(data):
     try:
         start, end = _function(data)
         code = data[start:end]
         marker = code.find(TIER)
-        if marker < 0 or code.find(TIER, marker+1) >= 0:
+        if marker < 0:
+            return _inspect_selected(data, start, end)
+        if code.find(TIER, marker+1) >= 0:
             raise ValueError("unknown tier test")
         # JNE after comparing the last byte of 'free-tier' leads to the
         # original loop's next-entry block. Validate that destination too.
@@ -109,29 +162,71 @@ def inspect_bytes(data):
         return {"state": "unsupported", "error": str(e)}
 
 
+def inspect_bytes(data):
+    # Keep recognition of already installed historical patches. For new stock
+    # code prefer instruction/dataflow analysis, without a release-specific layout.
+    known = _inspect_known_bytes(data)
+    if known["state"] == "patched":
+        return known
+    try:
+        import cli_semantic
+        return cli_semantic.inspect(data)
+    except (ValueError, StopIteration, IndexError, struct.error, OverflowError) as e:
+        if known["state"] == "stock" and isinstance(e, cli_semantic.MetadataMissing):
+            return known
+        return {"state":"unsupported", "error":"Не удалось доказать совместимость CLI: "+str(e)}
+    except ImportError:
+        return known if known['state'] in ('stock','patched') else {
+            'state':'unsupported', 'error':'Для анализа инструкций необходим встроенный Capstone.'}
+
+
+def inspect_primary_bytes(data):
+    try:
+        import cli_semantic
+        return cli_semantic.inspect_primary(data)
+    except (ValueError, StopIteration, IndexError, struct.error, OverflowError, ImportError) as e:
+        return {"state":"unsupported", "error":str(e)}
+
+
 def inspect(path):
+    return _inspect_file(path, inspect_bytes)
+
+
+def inspect_primary(path):
+    return _inspect_file(path, inspect_primary_bytes)
+
+
+def _inspect_file(path, inspector):
     with Path(path).open("rb") as f:
         if not f.seek(0, 2):
             return {"state": "unsupported", "error": "empty executable"}
         f.seek(0)
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return inspect_bytes(data)
+            return inspector(data)
 
 
 def apply(path):
+    return _apply_with(path, inspect_bytes, '.region-')
+
+
+def apply_primary(path):
+    return _apply_with(path, inspect_primary_bytes, '.auth-')
+
+
+def _apply_with(path, inspector, suffix):
     path = Path(path)
     # Opening for write must succeed before creating or trusting a backup:
     # a running Windows executable is locked and remains untouched.
     with path.open("r+b") as f:
         data = f.read()
-        report = inspect_bytes(data)
+        report = inspector(data)
         if report["state"] == "patched":
             return
         if report["state"] != "stock":
             raise RuntimeError("Дополнительная проверка CLI не поддерживается: " + report.get("error", ""))
         import hashlib
         digest = hashlib.sha256(data).hexdigest()
-        backup = path.with_name(path.name+".region-"+digest[:16]+".orig")
+        backup = path.with_name(path.name+suffix+digest[:16]+".orig")
         if backup.exists():
             if hashlib.sha256(backup.read_bytes()).hexdigest() != digest:
                 raise RuntimeError("Резервная копия CLI повреждена. Файл не изменён.")
@@ -144,7 +239,7 @@ def apply(path):
             f.write(report["payload"])
             f.flush()
             f.seek(0)
-            if inspect_bytes(f.read())["state"] != "patched":
+            if inspector(f.read())["state"] != "patched":
                 raise RuntimeError("Повторная проверка CLI не прошла")
         except Exception:
             f.seek(0)

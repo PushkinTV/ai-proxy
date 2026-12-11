@@ -124,7 +124,12 @@ class PatchMonitor:
                     if not force and old and old[0] == current:
                         reports.append(dict(old[1]))
                         continue
-                    report["state"] = self._run(path, check=True)
+                    primary = cli_region.inspect_primary(path) if kind == "cli" else {"state":"unsupported"}
+                    if primary["state"] in ("stock","patched"):
+                        report["state"] = primary["state"]
+                        report["primary_engine"] = "dataflow"
+                    else:
+                        report["state"] = self._run(path, check=True)
                     if kind == "cli" and report["state"] in ("stock", "patched"):
                         extra = cli_region.inspect(path)
                         report["cli_gate"] = extra["state"]
@@ -157,7 +162,10 @@ class PatchMonitor:
             for report in reports:
                 if report["state"] == "stock":
                     try:
-                        self._run(Path(report["path"]), check=False)
+                        if report.get("primary_engine") == "dataflow":
+                            cli_region.apply_primary(Path(report["path"]))
+                        else:
+                            self._run(Path(report["path"]), check=False)
                         if report["kind"] == "cli":
                             cli_region.apply(Path(report["path"]))
                     except Exception as e:

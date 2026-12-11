@@ -172,13 +172,69 @@ class ProtectedBrowserTests(unittest.TestCase):
                 install.google_shortcuts(True)
                 self.assertTrue((menu / protected_browser.GOOGLE_SHORTCUT).is_file())
                 self.assertTrue((menu / 'Antigravity.lnk').is_file())
-                self.assertTrue((desk / 'Antigravity.lnk').is_file())
+                self.assertFalse((desk / 'Antigravity.lnk').exists())
                 self.assertTrue(install.google_shortcuts_bound())
                 install.google_shortcuts(False)
                 self.assertTrue((menu / protected_browser.GOOGLE_SHORTCUT).is_file())
-                # Antigravity.lnk stays on Desktop and Start Menu (restored to Antigravity.exe, NOT deleted!)
+                # The Start entry stays in place; an absent Desktop entry stays absent.
                 self.assertTrue((menu / 'Antigravity.lnk').is_file())
-                self.assertTrue((desk / 'Antigravity.lnk').is_file())
+                self.assertFalse((desk / 'Antigravity.lnk').exists())
                 self.assertFalse(install.google_shortcuts_bound())
                 install.remove_google_browser_shortcut()
                 self.assertFalse((menu / protected_browser.GOOGLE_SHORTCUT).exists())
+
+
+class GoogleShortcutLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.menu, self.desk = self.root/'menu', self.root/'desk'
+        self.menu.mkdir()
+        self.desk.mkdir()
+        self.ag = self.root/'Antigravity.exe'
+        self.ag.write_bytes(b'')
+        self.shell = install._shell
+
+        def redirected(script, **env):
+            script = (script.replace("[Environment]::GetFolderPath('Programs')", "$env:CP_TEST_MENU")
+                            .replace("[Environment]::GetFolderPath('Desktop')", "$env:CP_TEST_DESK"))
+            return self.shell(script, CP_TEST_MENU=str(self.menu), CP_TEST_DESK=str(self.desk), **env)
+
+        for mocker in (patch.object(install, '_shell', side_effect=redirected),
+                       patch.object(install, 'is_installed_copy', return_value=True),
+                       patch.object(antigravity, 'find_antigravity', return_value=self.ag)):
+            mocker.start()
+            self.addCleanup(mocker.stop)
+
+    def make_desktop_link(self, target):
+        r = self.shell("$w = New-Object -ComObject WScript.Shell; "
+                       "$l = $w.CreateShortcut($env:CP_LINK); $l.TargetPath=$env:CP_TARGET; $l.Save()",
+                       CP_LINK=str(self.desk/'Antigravity.lnk'), CP_TARGET=str(target))
+        self.assertEqual(r.returncode, 0)
+
+    def test_existing_desktop_link_updates_but_deleted_one_is_not_recreated(self):
+        self.make_desktop_link(self.ag)
+        install.google_shortcuts(True)
+        self.assertTrue(install.google_shortcuts_bound())
+        r = self.shell("$w = New-Object -ComObject WScript.Shell; "
+                       "$l=$w.CreateShortcut($env:CP_LINK); $l.TargetPath; $l.Arguments",
+                       CP_LINK=str(self.desk/'Antigravity.lnk'))
+        self.assertIn('--antigravity', r.stdout.decode('utf-8', 'replace'))
+        start_path = self.menu/'Antigravity.lnk'
+        self.assertTrue(start_path.exists())
+        (self.desk/'Antigravity.lnk').unlink()
+        self.assertTrue(install.google_shortcuts_bound())
+        install.google_shortcuts(True)
+        self.assertFalse((self.desk/'Antigravity.lnk').exists())
+        self.assertTrue(start_path.exists())
+        self.assertTrue(install.google_shortcuts_bound())
+
+    def test_unrelated_desktop_shortcut_is_not_a_binding_error(self):
+        other = self.root/'Other.exe'
+        other.write_bytes(b'')
+        self.make_desktop_link(other)
+        before = (self.desk/'Antigravity.lnk').read_bytes()
+        install.google_shortcuts(True)
+        self.assertTrue(install.google_shortcuts_bound())
+        self.assertEqual((self.desk/'Antigravity.lnk').read_bytes(), before)

@@ -10,6 +10,7 @@ set PY=%LOCALAPPDATA%\Programs\Python\Python310\python.exe
 set PYTHONPATH=%~dp0.build-deps
 set CHECK=%TEMP%\claudeproxy-selftest.json
 cd /d "%~dp0src"
+"%PY%" -c "import capstone" || exit /b 1
 "%PY%" -m unittest discover -s tests || exit /b 1
 pwsh -NoProfile -File tests\agy_proxy_test.ps1 -Python "%PY%" || exit /b 1
 if /i "%~1"=="preset" goto preset

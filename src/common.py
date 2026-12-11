@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 APPNAME = "Claude Proxy"
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ClaudeProxy"
 CONFIG = DATA / "config.json"
 EXE = DATA / "ClaudeProxy.exe"

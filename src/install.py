@@ -183,6 +183,8 @@ foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFol
   $p = Join-Path $dir 'Antigravity.lnk'
   $exists = Test-Path -LiteralPath $p
   if ($env:CP_ON -eq '1') {
+    # Desktop shortcuts are optional: update an existing one, never recreate a deleted one.
+    if (-not $exists -and $dir -eq [Environment]::GetFolderPath('Desktop')) { continue }
     $l = $w.CreateShortcut($p)
     if (-not $exists -or ($l.TargetPath -ieq $env:CP_AG_EXE) -or ($l.TargetPath -ieq $env:CP_EXE -and $l.Arguments -eq '--antigravity')) {
       $l.TargetPath = $env:CP_EXE
@@ -229,8 +231,13 @@ if ($lg.TargetPath -ine $env:CP_EXE -or $lg.Arguments -ne '--google-browser') { 
 if ($env:CP_AG_EXE) {
   foreach ($dir in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {
     $p = Join-Path $dir 'Antigravity.lnk'
-    if (-not (Test-Path -LiteralPath $p)) { 'no'; exit 0 }
+    if (-not (Test-Path -LiteralPath $p)) {
+      if ($dir -eq [Environment]::GetFolderPath('Desktop')) { continue }
+      'no'; exit 0
+    }
     $l = $w.CreateShortcut($p)
+    # An unrelated user shortcut is not one of our bindings.
+    if ($dir -eq [Environment]::GetFolderPath('Desktop') -and $l.TargetPath -ine $env:CP_AG_EXE -and $l.TargetPath -ine $env:CP_EXE) { continue }
     if ($l.TargetPath -ine $env:CP_EXE -or $l.Arguments -ne '--antigravity') { 'no'; exit 0 }
   }
 }

@@ -1281,6 +1281,10 @@ def selftest(result):
     its built-in settings. Touches nothing: no bridge, no bindings, no settings file."""
     import json
     antigravity_patch.PatchMonitor()._helper()
+    import cli_semantic
+    import capstone
+    if len(cli_semantic.disassemble(bytes.fromhex('31c0c3'),0,3)) != 2:
+        raise RuntimeError('Встроенный анализатор инструкций не работает')
     ctk.set_appearance_mode("dark")
     root = hidden_root(ctk.CTk)
     label(root, "тест").pack()
@@ -1291,6 +1295,7 @@ def selftest(result):
     preset = load_preset() or {}
     with open(result, "w", encoding="utf-8") as f:
         json.dump({"version": VERSION, "tray": pystray is not None, "preset": bool(preset), "patch_helper": True,
+                   "semantic_decoder": capstone.__version__,
                    "proxies": [p["name"] for p in preset.get("proxies", [])],
                    "services": {k: (proxy_of(k, preset) or {}).get("name") for k in SERVICE_KEYS if preset and service_on(k, preset)}},
                   f, ensure_ascii=False)
