@@ -25,7 +25,7 @@ function Remove-AdminParts($sid) {
   $group = 'ClaudeProxy.Clients.' + $sid
   $ggroup = 'ClaudeProxy.Google.' + $sid
   $fw = New-Object -ComObject HNetCfg.FwPolicy2
-  foreach ($r in @($fw.Rules | Where-Object { $_.Grouping -eq $group -or $_.Grouping -eq $ggroup })) { $fw.Rules.Remove($r.Name) }
+  foreach ($r in @($fw.Rules | Where-Object { $_.Grouping -eq $group -or $_.Grouping -eq $ggroup -or $_.Grouping -eq ($ggroup.Replace('ClaudeProxy.Google.','ClaudeProxy.OpenAI.')) })) { $fw.Rules.Remove($r.Name) }
   netsh advfirewall firewall delete rule name=$Rule | Out-Null
   # ChatGPT's block in the hosts file; the other lines stay byte for byte (Latin-1 keeps every byte)
   if (Test-Path -LiteralPath $HostsFile) {
@@ -136,7 +136,7 @@ function Test-State {
   $out['Брандмауэр не блокирует Anthropic'] = -not $fw
   $group = 'ClaudeProxy.Clients.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $ggroup = 'ClaudeProxy.Google.' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $out['Правила для клиентов сняты'] = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object { $_.Grouping -eq $group -or $_.Grouping -eq $ggroup }).Count -eq 0
+  $out['Правила для клиентов сняты'] = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object { $_.Grouping -eq $group -or $_.Grouping -eq $ggroup -or $_.Grouping -eq ($ggroup.Replace('ClaudeProxy.Google.','ClaudeProxy.OpenAI.')) }).Count -eq 0
   $h = if (Test-Path -LiteralPath $HostsFile) { [IO.File]::ReadAllText($HostsFile) } else { '' }
   $out['ChatGPT не закрыт в файле hosts'] = -not ($h -match '# >>> ClaudeProxy')
   $out

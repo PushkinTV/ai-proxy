@@ -84,6 +84,7 @@ def state(services, routes, proxies=(USA, SERVER), sites=(), down=(), firewall=T
     s.by_service = counts or {}
     s.firewall = {"rule": firewall, "off_profiles": [],
                   "guard": {"ready": firewall, "owned": firewall, "missing": 0 if firewall else 1},
+                  "openai_guard": {"ready": firewall, "found": 2},
                   "google_guard": {"ready": firewall, "owned": firewall, "missing": 0 if firewall else 1}}
     now = time.time()
     s.checks = {p["id"]: ({"ok": False, "ip": "", "secs": 0, "when": now, "err": "прокси не ответил вовремя", "fails": 3}

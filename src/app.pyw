@@ -445,14 +445,14 @@ class Tray:
 ROWS = {"claude": (("code", "Claude Code"), ("desktop", "приложение Claude и Cowork"),
                    ("browser", "claude.ai в браузере"), ("guard", "прямой интернет для клиентов"),
                    ("shortcut", "ярлык защищённого окна"), ("firewall", "блокировка обхода (брандмауэр)")),
-        "chatgpt": (("browser", "сайт и приложения"), ("codex", "Codex"), ("block", "блокировка обхода (файл hosts)")),
+        "chatgpt": (("browser", "сайт и приложения"), ("codex", "Codex"), ("block", "блокировка обхода (файл hosts)"), ("openai_guard", "защита ChatGPT и Codex")),
         "google": (("browser", "Gemini / Google в браузере"), ("google_guard", "прямой интернет для Antigravity"),
                    ("google_shortcut", "ярлыки Antigravity и браузера")),
         "custom": (("browser", "сайты в браузере"),)}
 ALL_OK = {"claude": "✓ клиенты привязаны · для сайта откройте защищённое окно",
-          "chatgpt": "✓ сайт и приложения · обход закрыт",
+          "chatgpt": "✓ прокси и правила клиентов настроены",
           "google": "✓ Antigravity привязан · в Пуске ярлык «Google - US»"}
-ADMIN_ROWS = {"claude": ("desktop", "firewall", "guard"), "chatgpt": ("block",), "google": ("google_guard",)}
+ADMIN_ROWS = {"claude": ("desktop", "firewall", "guard"), "chatgpt": ("block", "openai_guard"), "google": ("google_guard",)}
 RANK = {GREEN: 0, ORANGE: 1, RED: 2}
 
 
@@ -608,7 +608,7 @@ class App:
             if time.time() - self.checking.get(pid, 0) < 60:
                 continue
             self.checking[pid] = time.time()
-            fut = self.proxy.submit(asyncio.wait_for(bridge.check_exit(proxy), 45))
+            fut = self.proxy.submit(asyncio.wait_for(bridge.verify_configured(proxy), 45))
             fut.add_done_callback(lambda f, pid=pid: self.check_done(pid, f))
 
     def check_done(self, pid, f):
@@ -929,6 +929,17 @@ class App:
             out["guard"] = ("✓", OK_FG, "")
         out["shortcut"] = (("✗", BAD_FG, self.bind_errors["shortcut"]) if "shortcut" in self.bind_errors
                            else ("✓", OK_FG, ""))
+        oai = (fw or {}).get("openai_guard")
+        if fw is None:
+            out["openai_guard"] = ("…", DIM, "проверяю")
+        elif fw.get("off_profiles"):
+            out["openai_guard"] = ("⚠", WARN_FG, "отключён брандмауэр Windows")
+        elif not oai or not oai.get("ready"):
+            out["openai_guard"] = ("✗", BAD_FG, "нажмите «Исправить»")
+        elif not oai.get("found", 0):
+            out["openai_guard"] = ("✓", OK_FG, "локальные клиенты не найдены")
+        else:
+            out["openai_guard"] = ("✓", OK_FG, "")
         gguard = (fw or {}).get("google_guard")
         if fw is None:
             out["google_guard"] = ("…", DIM, "проверяю")
@@ -970,12 +981,12 @@ class App:
         ops = self.weak(self.row_states())
         if first:
             # right after switching on: the firewall state may not be read yet, so ask for what is on
-            ops = {k: True for k in ADMIN_ROWS if service_on(k) and (k in ops or k in ("claude", "google") and STATE.firewall is None)}
+            ops = {k: True for k in ADMIN_ROWS if service_on(k) and (k in ops or STATE.firewall is None)}
         if first and ops:
             why = {"claude": "• Claude: настольный Claude и Cowork ходят только через прокси, а брандмауэр "
                              "закрывает прямой интернет для найденных клиентов Claude. Защита WebRTC действует в отдельном окне Chrome.",
-                   "chatgpt": "• ChatGPT: его адреса закрываются в файле hosts, и мимо прокси ChatGPT и Codex "
-                              "не подключатся.",
+                   "chatgpt": "• ChatGPT: файл hosts и брандмауэр закроют прямой доступ для найденных ChatGPT и Codex. "
+                              "Некоторые прямые соединения могут перестать работать.",
                    "google": "• Antigravity / Google: брандмауэр закрывает прямой интернет для Antigravity, "
                              "language_server и agy (только через локальный мост). YouTube и Google Диск не затрагиваются."}
             if not messagebox.askokcancel(
@@ -997,7 +1008,7 @@ class App:
                 self.bind_errors, self.admin_errors = res
             STATE.firewall = None  # re-read below
             threading.Thread(target=lambda: (bridge.apply_scan(bridge.scan(
-                leaks=service_on("claude"), firewall=(service_on("claude") or service_on("google")),
+                leaks=service_on("claude"), firewall=any(service_on(k) for k in ADMIN_ROWS), openai_leaks=service_on("chatgpt"),
                 google_leaks=service_on("google"))), STATE.ui_queue.put("refresh")), daemon=True).start()
             self.read_bindings()
             self.refresh()
@@ -1030,14 +1041,19 @@ class App:
         chk = STATE.checks.get(proxy["id"])
         expected = proxy.get("expected_exit_ip")
         shown = (expected or proxy["socks_host"]) + where(proxy)
+        if not expected:
+            return RED, shown, "сохраните прокси заново для проверки выходного IP"
         if chk is None:
             return ORANGE, shown, ""
         if not chk["ok"]:
+            cached = STATE.exit_cache.get(proxy["id"])
+            if cached and cached[0] == proxy and cached[1] != expected:
+                return RED, cached[1], "выходной IP изменился, соединения остановлены"
             if chk.get("fails", 1) < 3:
                 return ORANGE, shown, "проверка прокси не прошла (%s), перепроверяю" % chk["err"]
             return RED, shown, "прокси «%s» не отвечает %d проверки подряд (%s)" % (proxy["name"], chk["fails"], chk["err"])
         if expected and chk["ip"] != expected:
-            return ORANGE, chk["ip"], "адрес прокси изменился: был %s (сохраните прокси заново, если так и задумано)" % expected
+            return RED, chk["ip"], "выходной IP изменился, соединения остановлены (ожидался %s)" % expected
         return GREEN, chk["ip"] + where(proxy), ""
 
     def refresh(self):
@@ -1066,15 +1082,19 @@ class App:
             word, head = "Работает", ""
         claude_leaks = STATE.leaks if (on and service_on("claude") and STATE.leaks) else []
         google_leaks = STATE.google_leaks if (on and service_on("google") and STATE.google_leaks) else []
-        if claude_leaks or google_leaks:
+        openai_leaks = STATE.openai_leaks if service_on("chatgpt") else []
+        if openai_leaks or claude_leaks or google_leaks:
             color, word = RED, "Есть обход прокси"
             parts = []
+            if openai_leaks:
+                parts.append("ChatGPT/Codex: %s" % ", ".join(openai_leaks))
             if claude_leaks:
                 parts.append("Anthropic: %s" % ", ".join(claude_leaks))
             if google_leaks:
                 parts.append("Antigravity: %s" % ", ".join(google_leaks))
-            head = ("Напрямую в обход прокси подключены — %s. Эти программы открыли до включения защиты "
-                    "или без ярлыка прокси — перезапустите их." % "; ".join(parts))
+            head = "Внешние TCP-соединения вне моста — %s. Проверьте правила и перезапустите клиент." % "; ".join(parts)
+        elif on and color == GREEN and (STATE.scan_failed or STATE.firewall is None) and any(active(k) for k in ADMIN_ROWS):
+            color, word, head = ORANGE, "Защита не подтверждена", "Нет результата проверки брандмауэра или соединений."
         elif on and color == GREEN and weak:
             color, word = ORANGE, "Работает, но обход не закрыт"
             head = "Нажмите «Исправить» в карточке %s." % listing([TITLES[k] for k in weak])
@@ -1206,11 +1226,12 @@ def listen(port):
     return sock
 
 
-def poke_running(port):
-    """Ask a running copy to show its window. True when the port belongs to Claude Proxy."""
+def poke_running(port, *, show=True):
+    """Identify a running copy, optionally asking it to show its window."""
+    target = bridge.SHOW_PATH if show else bridge.PAC_PATH
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
-            s.sendall(("GET %s HTTP/1.1\r\nHost: local\r\n\r\n" % bridge.SHOW_PATH).encode())
+            s.sendall(("GET %s HTTP/1.1\r\nHost: local\r\n\r\n" % target).encode())
             return bridge.APP_HEADER.encode() in s.recv(4096)
     except OSError:
         return False
@@ -1349,7 +1370,7 @@ def main():
             cfg = load_config()
             if not service_on("google", cfg) or proxy_of("google", cfg) is None:
                 raise ValueError("Сначала включите Antigravity / Google и назначьте ему прокси в Claude Proxy.")
-            if not poke_running(cfg.get("listen_port", DEFAULT_PORT)):
+            if not poke_running(cfg.get("listen_port", DEFAULT_PORT), show=False):
                 raise ValueError("Claude Proxy сейчас не запущен. Сначала запустите Claude Proxy, иначе брандмауэр не выпустит Antigravity в интернет.")
             gport = service_port("google", cfg)
             restart = False

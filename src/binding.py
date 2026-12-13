@@ -228,7 +228,8 @@ HOSTS_END = b"# <<< ClaudeProxy"
 CHATGPT_BLOCK = ["chatgpt.com", "www.chatgpt.com", "ws.chatgpt.com", "ab.chatgpt.com", "cdn.chatgpt.com",
                  "openai.com", "www.openai.com", "api.openai.com", "auth.openai.com", "auth0.openai.com",
                  "chat.openai.com", "platform.openai.com", "cdn.oaistatic.com", "files.oaiusercontent.com",
-                 "sora.com", "www.sora.com"]
+                 "sora.com", "www.sora.com", "desktop.chat.openai.com", "setup.auth.openai.com",
+                 "cdn.openaimerge.com", "persistent.oaistatic.com", "codex-cloud-environments.chatgpt.com"]
 _HOSTS_BLOCK_RE = re.compile(rb"(\r?\n)*" + re.escape(HOSTS_MARK) + rb".*?" + re.escape(HOSTS_END) + rb"[^\r\n]*(\r?\n)*", re.S)
 
 
@@ -239,7 +240,7 @@ def hosts_block_present(whole=True):
             m = _HOSTS_BLOCK_RE.search(f.read())
     except OSError:
         return False
-    return bool(m) and (not whole or all(b"0.0.0.0 " + h.encode() + b"\r\n" in m.group(0) for h in CHATGPT_BLOCK))
+    return bool(m) and (not whole or all(prefix + h.encode() in m.group(0).splitlines() for h in CHATGPT_BLOCK for prefix in (b"0.0.0.0 ", b":: ")))
 
 
 def set_hosts_block(on):
@@ -367,15 +368,25 @@ def set_client_guard(sid, on):
 
 
 def set_google_guard(sid, on):
+    set_service_guard(sid, on, "Google")
+
+
+def set_openai_guard(sid, on):
+    set_service_guard(sid, on, "OpenAI")
+
+
+def set_service_guard(sid, on, service):
+    if service not in ("Google", "OpenAI"):
+        raise ValueError("Invalid service")
     if not re.fullmatch(r"S-1-5-\d+(?:-\d+)+", sid):
         raise ValueError("некорректный SID пользователя")
     cmd = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + guard_source() +
-           "\ntry { Invoke-GoogleGuard " + ("on" if on else "off") + " '" + sid +
+           "\ntry { Invoke-" + service + "Guard " + ("on" if on else "off") + " '" + sid +
            "' } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }")
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
                             capture_output=True, timeout=80, creationflags=NO_WINDOW)
     if result.returncode:
-        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "не удалось настроить защиту Antigravity/Google")
+        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "не удалось настроить защиту " + service)
 
 
 def admin_parts_present(port):
@@ -388,7 +399,7 @@ def admin_parts_present(port):
     google_guard = fw.get("google_guard")
     if policy_bound(port) or d is None or fw.get("rule") or guard is None or guard.get("owned"):
         out["claude"] = False
-    if hosts_block_present(whole=False):
+    if d is None or (fw.get("openai_guard") or {}).get("owned") or hosts_block_present(whole=False):
         out["chatgpt"] = False
     if d is None or (google_guard and google_guard.get("owned")):
         out["google"] = False
@@ -416,6 +427,10 @@ def elevated_main(argv):
         except Exception as e:
             errors.append("защита клиентов Claude: %s" % e)
     if "chatgpt" in ops:
+        try:
+            set_openai_guard(sid, ops["chatgpt"] == "on")
+        except Exception as e:
+            errors.append("защита ChatGPT/Codex: %s" % e)
         try:
             set_hosts_block(ops["chatgpt"] == "on")
         except Exception as e:

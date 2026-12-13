@@ -11,6 +11,8 @@ the SOCKS5 proxy unresolved, so DNS for them happens on its side.
 """
 import asyncio
 import ipaddress
+import ssl
+import re
 import json
 import os
 from pathlib import Path
@@ -22,7 +24,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from common import ANTHROPIC_NETS, CFG, active_map, log, proxy_of, service_on
+from common import ANTHROPIC_NETS, CFG, SERVICES, active_map, log, proxy_of, service_on
 
 SHOW_PATH = "/__show__"
 PAC_PATH = "/proxy.pac"
@@ -52,6 +54,12 @@ class State:
         self.by_service = {}     # service key -> connections since start
         self.busy_ports = set()  # services whose local port another program holds
         self.conns = set()
+        self.by_proxy = {}
+        self.exit_cache = {}
+        self.probes = {}
+        self.openai_leaks = []
+        self.scan_failed = False
+        self.bridge_loop = None
         self.net = {}            # local ip -> {"name", "desc", "hw"}
         self.net_ok = None       # None: not scanned yet, False: scanning does not work here
         self.net_try = 0.0
@@ -75,20 +83,23 @@ $ips = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object {
   @{ ip = ($_.IPAddress -replace '%%.*$', ''); name = $_.InterfaceAlias; desc = $(if ($a) { $a.InterfaceDescription } else { '' }); hw = $(if ($a) { [bool]$a.HardwareInterface } else { $null }) }
 })
 $leaks = @()
-if ('%(leaks)s' -eq 'yes') {
-  $leaks = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
-    Where-Object { $_.RemoteAddress -like '*160.79.10[45].*' -or $_.RemoteAddress -like '2607:6bc0:*' } |
-    ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; @{ pid = [int]$_.OwningProcess; name = $(if ($p) { $p.ProcessName } else { '?' }) } })
-}
 $google_leaks = @()
-if ('%(gleaks)s' -eq 'yes') {
-  $gprocs = @{}
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(Antigravity|language_server|agy)$' } | ForEach-Object { $gprocs[[int]$_.Id] = $_.ProcessName }
-  if ($gprocs.Count -gt 0) {
-    $google_leaks = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
-      Where-Object { $gprocs.ContainsKey([int]$_.OwningProcess) -and $_.RemoteAddress -notin @('127.0.0.1', '::1', '0.0.0.0', '::') -and $_.RemoteAddress -notlike '::ffff:127.0.0.1' } |
-      ForEach-Object { @{ pid = [int]$_.OwningProcess; name = $gprocs[[int]$_.OwningProcess] } })
-  }
+$openai_leaks = @()
+$scan_failed = $false
+if ('%(leaks)s' -eq 'yes' -or '%(gleaks)s' -eq 'yes' -or '%(oleaks)s' -eq 'yes') {
+  $names = @{}
+  Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $names[[int]$_.Id]=$_.ProcessName }
+  try {
+    foreach ($t in @(Get-NetTCPConnection -State Established -ErrorAction Stop)) {
+      $ip = $t.RemoteAddress -replace '^::ffff:', ''
+      if ($ip -eq '::1' -or $ip -like '127.*' -or $ip -in '0.0.0.0','::') {continue}
+      $name = $names[[int]$t.OwningProcess]
+      $item = @{pid=[int]$t.OwningProcess; name=$name}
+      if ('%(leaks)s' -eq 'yes' -and ($ip -match '^160\.79\.10[45]\.' -or $ip -like '2607:6bc0:*' -or $name -match '^(claude|claude-ssh-broker|claude-ssh-proxy)$')) {$leaks += $item}
+      if ('%(gleaks)s' -eq 'yes' -and $name -match '^(Antigravity|language_server|agy)$') {$google_leaks += $item}
+      if ('%(oleaks)s' -eq 'yes' -and $name -match '^(ChatGPT|codex)$') {$openai_leaks += $item}
+    }
+  } catch { $scan_failed = $true }
 }
 $fw = $null
 if ('%(fw)s' -eq 'yes') {
@@ -103,9 +114,11 @@ if ('%(fw)s' -eq 'yes') {
   try { $guard = Invoke-ClaudeGuard check $sid } catch { }
   $google_guard = $null
   try { $google_guard = Invoke-GoogleGuard check $sid } catch { }
-  $fw = @{ rule = $ok; off_profiles = $off; guard = $guard; google_guard = $google_guard }
+  $openai_guard = $null
+  try { $openai_guard = Invoke-OpenAIGuard check $sid } catch { }
+  $fw = @{ openai_guard = $openai_guard; rule = $ok; off_profiles = $off; guard = $guard; google_guard = $google_guard }
 }
-@{ ips = $ips; leaks = $leaks; google_leaks = $google_leaks; fw = $fw } | ConvertTo-Json -Depth 4 -Compress
+@{ ips = $ips; openai_leaks = $openai_leaks; scan_failed = $scan_failed; leaks = $leaks; google_leaks = $google_leaks; fw = $fw } | ConvertTo-Json -Depth 4 -Compress
 """
 
 FW_RULE = "ClaudeProxy_block_direct_Anthropic"
@@ -116,10 +129,10 @@ def guard_source():
     return (base / "client_guard.ps1").read_text(encoding="utf-8-sig")
 
 
-def scan(leaks=True, firewall=True, google_leaks=False):
+def scan(leaks=True, firewall=True, google_leaks=False, openai_leaks=False):
     """One PowerShell pass: local addresses with their adapters, plus (optionally) direct connections
     to Anthropic / Antigravity and the firewall rule state. Returns the parsed dict or None if PowerShell failed."""
-    script = SCAN_PS % {"leaks": "yes" if leaks else "no", "gleaks": "yes" if google_leaks else "no",
+    script = SCAN_PS % {"oleaks": "yes" if openai_leaks else "no", "leaks": "yes" if leaks else "no", "gleaks": "yes" if google_leaks else "no",
                         "fw": "yes" if firewall else "no", "rule": FW_RULE}
     try:
         if firewall:
@@ -146,6 +159,8 @@ def set_net(d):
 
 def apply_scan(d):
     set_net(d)
+    STATE.scan_failed = d is None or d.get("scan_failed", False)
+    STATE.openai_leaks = list(dict.fromkeys("%s (PID %d)" % (x["name"], x["pid"]) for x in ((d or {}).get("openai_leaks") or [])))
     if d is None:
         STATE.leaks = None
         STATE.google_leaks = None
@@ -171,7 +186,13 @@ def classify(ip):
     info = STATE.net.get(ip)
     if info is None or info.get("hw") is None:
         return "unknown"
-    return "direct" if info["hw"] else "vpn"
+    if info["hw"]:
+        return "direct"
+    # Virtual switches and host-only interfaces are not evidence of a VPN.
+    adapter = (info.get("name", "") + " " + info.get("desc", "")).lower()
+    if re.search(r"hyper-v|vethernet|virtualbox|vmware|loopback|wan miniport|docker|vswitch", adapter):
+        return "direct"
+    return "vpn" if re.search(r"\b(happ-xray|happ tunnel|wintun|wireguard|amnezi[a-z]*|openvpn|tap-windows|sing-box|tailscale|warp)\b", adapter) else "unknown"
 
 
 _rescan_lock = threading.Lock()
@@ -236,8 +257,10 @@ async def socks_open(host, port, proxy):
     need_vpn = vpn_required()
     if need_vpn:
         # decide before the first packet: the TCP connection itself would reveal the home address
-        await ensure_vpn(route_source(family, addr))
-    r, w = await asyncio.wait_for(asyncio.open_connection(addr[0], addr[1]), 15)
+        source = route_source(family, addr)
+        await ensure_vpn(source)
+    local = (source, 0) if need_vpn else None
+    r, w = await asyncio.wait_for(asyncio.open_connection(addr[0], addr[1], family=family, local_addr=local), 15)
     try:
         local_ip = (w.get_extra_info("sockname") or ("",))[0]
         STATE.route = local_ip
@@ -275,7 +298,7 @@ async def socks_open(host, port, proxy):
             n = (await r.readexactly(1))[0]
             await r.readexactly(n + 2)
         return r, w
-    except Exception:
+    except BaseException:
         w.close()
         raise
 
@@ -409,6 +432,7 @@ async def handle(reader, writer, svc="claude"):
             await reply(writer, "404 Not Found")
         return
 
+    incoming_service = svc
     if not STATE.enabled.is_set() or not service_on(svc):
         await reply(writer, "503 Claude-Proxy switched off")
         return
@@ -439,11 +463,28 @@ async def handle(reader, writer, svc="claude"):
         await reply(writer, "403 Loopback target must bypass proxy")
         return
 
+    # Tool subprocesses may inherit the parent app's proxy. Resolve known first-party
+    # destinations to their assigned service even if they arrive at another port.
+    target_host = host.lower().rstrip(".")
+    # Keep shared identity, CAPTCHA and telemetry on the originating protected profile.
+    shared = ("accounts.google.com", "oauth2.googleapis.com", "consent.google.com",
+              "myaccount.google.com", "hcaptcha.com", "challenges.cloudflare.com",
+              "datadoghq.com", "browser-intake-us5-datadoghq.com")
+    for owner, service in SERVICES.items():
+        if service_on(owner) and any(d not in shared and (target_host == d or target_host.endswith("." + d)) for d in service["domains"]):
+            svc = owner
+            break
+    proxy = proxy_of(svc)
+    if proxy is None:
+        await reply(writer, "502 No proxy chosen")
+        return
+    proxy = dict(proxy)
     with STATE.lock:
         STATE.hosts[host] = STATE.hosts.get(host, 0) + 1
         STATE.by_service[svc] = STATE.by_service.get(svc, 0) + 1
     log.info("%s %s %s:%s via %s", svc, "CONNECT" if is_connect else method, host, port, proxy.get("name", "?"))
     try:
+        await require_verified_exit(proxy)
         ur, uw = await asyncio.wait_for(socks_open(host, port, proxy), 30)
     except Exception as e:
         STATE.last_error = describe_error(e)
@@ -451,7 +492,8 @@ async def handle(reader, writer, svc="claude"):
         await reply(writer, "502 Bad Gateway")
         return
 
-    if not STATE.enabled.is_set() or not service_on(svc):
+    if (not STATE.enabled.is_set() or not service_on(svc) or not service_on(incoming_service) or proxy_of(svc) != proxy
+            or not exit_verified(proxy)):
         # switched off while the SOCKS5 handshake was running
         uw.close()
         await reply(writer, "503 Claude-Proxy switched off")
@@ -471,30 +513,50 @@ async def handle(reader, writer, svc="claude"):
         STATE.active += 1
         STATE.total += 1
         STATE.conns.add(pair)
+        STATE.by_proxy[pair] = proxy["id"]
     try:
         await asyncio.gather(pipe(reader, uw), pipe(ur, writer))
     finally:
         with STATE.lock:
             STATE.active -= 1
             STATE.conns.discard(pair)
+            STATE.by_proxy.pop(pair, None)
 
 
-def drop_all_connections():
+def drop_all_connections(pid=None):
     with STATE.lock:
-        pairs = list(STATE.conns)
+        pairs = [pair for pair in STATE.conns if pid is None or STATE.by_proxy.get(pair) == pid]
     for a, b in pairs:
         for w in (a, b):
             try:
-                w.close()
+                if STATE.bridge_loop:
+                    STATE.bridge_loop.call_soon_threadsafe(w.close)
+                else:
+                    w.close()
             except Exception:
                 pass
 
 
 # ---------- exit address check ----------
 
+async def upgrade_tls(writer, host):
+    context = await asyncio.to_thread(ssl.create_default_context)
+    if hasattr(writer, "start_tls"):
+        await writer.start_tls(context, server_hostname=host, ssl_handshake_timeout=10)
+    else:
+        # Python 3.10 has loop.start_tls, but StreamWriter.start_tls arrived in 3.11.
+        transport = await asyncio.get_running_loop().start_tls(
+            writer.transport, writer.transport.get_protocol(), context,
+            server_side=False, server_hostname=host, ssl_handshake_timeout=10)
+        if transport is None:
+            raise OSError("TLS connection closed")
+        writer._transport = transport
+
+
 async def http_get_via_socks(host, path, proxy):
-    r, w = await socks_open(host, 80, proxy)
+    r, w = await socks_open(host, 443, proxy)
     try:
+        await upgrade_tls(w, host)
         w.write(("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ClaudeProxy\r\nConnection: close\r\n\r\n" % (path, host)).encode())
         await w.drain()
         head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 20))[:-4]
@@ -505,13 +567,80 @@ async def http_get_via_socks(host, path, proxy):
             name, _, value = line.partition(b":")
             if name.strip().lower() == b"content-length" and value.strip().isdigit():
                 length = int(value.strip())
-        body = await asyncio.wait_for(r.read(-1) if length is None else r.readexactly(length), 20)
+        if length is not None and length > 1024:
+            raise OSError("слишком большой ответ проверки IP")
+        if b"transfer-encoding: chunked" in head.lower():
+            body = bytearray()
+            while True:
+                size = int((await r.readline()).split(b";", 1)[0].strip(), 16)
+                if size == 0:
+                    break
+                if size < 0 or len(body) + size > 1024:
+                    raise OSError("некорректный размер ответа")
+                body.extend(await r.readexactly(size))
+                if await r.readexactly(2) != b"\r\n":
+                    raise OSError("некорректный ответ проверки IP")
+        elif length is not None:
+            body = await asyncio.wait_for(r.readexactly(length), 20)
+        else:
+            body = bytearray()
+            while len(body) <= 1024:
+                block = await asyncio.wait_for(r.read(1025-len(body)), 15)
+                if not block:
+                    break
+                body.extend(block)
+            if len(body) > 1024:
+                raise OSError("слишком большой ответ проверки IP")
     finally:
         w.close()
     status = head.split(b"\r\n", 1)[0].split(b" ")
     if len(status) < 2 or status[1] != b"200":
         raise OSError("сервис проверки ответил: %s" % head.split(b"\r\n", 1)[0].decode("latin-1", "replace"))
     return body.decode("utf-8", "replace").strip()
+
+
+def exit_verified(proxy):
+    if not proxy.get("expected_exit_ip"):
+        return not REQUIRE_VPN
+    cached = STATE.exit_cache.get(proxy["id"])
+    return bool(cached and cached[0] == proxy and cached[1] == proxy["expected_exit_ip"]
+                and time.monotonic() - cached[2] < 90)
+
+
+async def verify_configured(proxy):
+    snapshot = dict(proxy)
+    pid = snapshot["id"]
+    task = STATE.probes.get(pid)
+    if task and task[0] == snapshot and not task[1].done():
+        return await asyncio.shield(task[1])
+
+    async def probe():
+        try:
+            ip, secs = await asyncio.wait_for(check_exit(snapshot), 25)
+            if STATE.probes.get(pid, (None,))[0] == snapshot:
+                STATE.exit_cache[pid] = (snapshot, ip, time.monotonic())
+                if snapshot.get("expected_exit_ip") and ip != snapshot["expected_exit_ip"]:
+                    drop_all_connections(pid)
+            return ip, secs
+        finally:
+            if STATE.probes.get(pid, (None, None))[1] is asyncio.current_task():
+                STATE.probes.pop(pid, None)
+
+    future = asyncio.create_task(probe())
+    STATE.probes[pid] = (snapshot, future)
+    return await asyncio.shield(future)
+
+
+async def require_verified_exit(proxy):
+    if exit_verified(proxy):
+        return
+    if not proxy.get("expected_exit_ip"):
+        raise OSError("сохраните прокси заново для проверки выходного IP")
+    cached = STATE.exit_cache.get(proxy["id"])
+    if not cached or cached[0] != proxy or time.monotonic() - cached[2] >= 90:
+        await verify_configured(proxy)
+    if not exit_verified(proxy):
+        raise OSError("выходной IP не подтверждён, соединение заблокировано")
 
 
 async def check_exit(proxy):
@@ -528,7 +657,7 @@ async def check_exit(proxy):
 async def lookup_country(proxy):
     """Two-letter country code of the exit address; best effort, '' when unknown."""
     try:
-        return (await asyncio.wait_for(http_get_via_socks("ip-api.com", "/line/?fields=countryCode", proxy), 20))[:2]
+        return (await asyncio.wait_for(http_get_via_socks("ipinfo.io", "/country", proxy), 20))[:2]
     except Exception:
         return ""
 
@@ -550,6 +679,7 @@ class ProxyThread(threading.Thread):
 
     def run(self):
         asyncio.set_event_loop(self.loop)
+        STATE.bridge_loop = self.loop
 
         def quiet(loop, context):
             exc = context.get("exception")
@@ -573,8 +703,9 @@ def watch_loop(every=30):
         # direct connections and the firewall rules matter while Claude or Antigravity/Google is bound
         claude = service_on("claude")
         google = service_on("google")
-        if not claude and not google:
+        openai = service_on("chatgpt")
+        if not claude and not google and not openai:
             STATE.firewall = None
-        apply_scan(scan(leaks=claude, firewall=(claude or google), google_leaks=google))
+        apply_scan(scan(leaks=claude, firewall=(claude or google or openai), google_leaks=google, openai_leaks=openai))
         STATE.ui_queue.put("refresh")
         time.sleep(every)

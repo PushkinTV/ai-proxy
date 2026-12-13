@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 APPNAME = "Claude Proxy"
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ClaudeProxy"
 CONFIG = DATA / "config.json"
 EXE = DATA / "ClaudeProxy.exe"
@@ -35,7 +35,8 @@ SERVICES = {
                            "hcaptcha.com", "datadoghq.com", "browser-intake-us5-datadoghq.com"]},
     "chatgpt": {"title": "ChatGPT",
                 "domains": ["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com",
-                            "sora.com", "challenges.cloudflare.com"]},
+                            "sora.com", "challenges.cloudflare.com", "cdn.openaimerge.com",
+                            "o207216.ingest.sentry.io", "o33249.ingest.sentry.io"]},
     "google": {"title": "Antigravity / Google",
                "domains": ["antigravity.google", "antigravity.googleapis.com", "antigravity-pa.googleapis.com",
                            "antigravity-unleash.goog", "daily-cloudcode-pa.googleapis.com",

@@ -237,7 +237,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch_off_during_handshake(self):
         entered, release = asyncio.Event(), asyncio.Event()
-        upstream_port = await self.server(lambda r, w: None)
+        upstream_port = await self.server(lambda r, w: w.close())
 
         async def slow_socks(host, port, proxy):
             entered.set()
@@ -285,7 +285,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         r, w = await self.request(b"GET /other HTTP/1.1\r\n\r\n")
         self.assertIn(b"404", await asyncio.wait_for(r.read(-1), 3))
 
-    async def test_exit_check_validates_answer(self):
+    @patch.object(bridge, "upgrade_tls")
+    async def test_exit_check_validates_answer(self, tls):
         answers = iter([b"HTTP/1.1 200 OK\r\n\r\n198.51.100.1", b"HTTP/1.1 500 Oops\r\n\r\n1.2.3.4",
                         b"HTTP/1.1 200 OK\r\n\r\n<html>blocked</html>"])
 
@@ -301,7 +302,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await bridge.check_exit(self.proxy)
 
-    async def test_exit_check_does_not_wait_for_close(self):
+    @patch.object(bridge, "upgrade_tls")
+    async def test_exit_check_does_not_wait_for_close(self, tls):
         # the proxy keeps the connection open after the answer
         async def http(r, w):
             await r.readuntil(b"\r\n\r\n")
@@ -312,6 +314,52 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         ip, secs = await asyncio.wait_for(bridge.check_exit(self.proxy), 5)
         self.assertEqual(ip, "198.51.100.1")
         self.assertLess(secs, 5)
+        tls.assert_awaited_once_with(unittest.mock.ANY, "api.ipify.org")
+
+    async def test_google_api_inherited_claude_proxy_uses_google_route(self):
+        google = proxy("p2", user="other")
+        common.CFG.update(proxies=[self.proxy,google], services={"google":True,"claude":True},
+                          routes={"claude":"p1","google":"p2"})
+        await self.use_socks(google,user=b"other")
+        bridge.STATE.enabled.set()
+        r, w = await self.request(b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"200",await r.readuntil(b"\r\n\r\n"))
+        self.assertEqual(bridge.STATE.by_service,{"google":1})
+
+    async def test_wrong_exit_blocks_before_target_and_closes_only_its_streams(self):
+        from unittest.mock import Mock
+        bridge.STATE.enabled.set()
+        self.proxy["expected_exit_ip"]="192.0.2.1"
+        a,b = (Mock(),Mock()),(Mock(),Mock())
+        bridge.STATE.conns.update((a,b))
+        bridge.STATE.by_proxy.update({a:"p1",b:"p2"})
+        with patch.object(bridge,"check_exit",return_value=("192.0.2.2",.1)) as verify, patch.object(bridge,"socks_open") as dial:
+            for _ in range(2):
+                r,w=await self.request(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+                self.assertIn(b"502",await r.readuntil(b"\r\n\r\n"))
+            verify.assert_awaited_once()
+            dial.assert_not_called()
+            for writer in a: writer.close.assert_called_once()
+            for writer in b: writer.close.assert_not_called()
+        with patch.object(bridge,"check_exit",return_value=("192.0.2.1",.1)):
+            await bridge.verify_configured(self.proxy)
+            self.assertTrue(bridge.exit_verified(self.proxy))
+
+    async def test_no_plaintext_fallback_after_tls_failure(self):
+        bridge.STATE.enabled.set()
+        self.proxy["expected_exit_ip"]="192.0.2.1"
+        await self.use_socks()
+        with patch.object(bridge,"upgrade_tls",side_effect=OSError("bad certificate")) as tls:
+            r,w=await self.request(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"502",await r.readuntil(b"\r\n\r\n"))
+            tls.assert_awaited_once()
+
+    async def test_concurrent_exit_checks_are_shared(self):
+        self.proxy["expected_exit_ip"]="192.0.2.1"
+        with patch.object(bridge,"check_exit",return_value=("192.0.2.1",.1)) as verify:
+            await asyncio.gather(*(bridge.require_verified_exit(self.proxy) for i in range(10)))
+            verify.assert_awaited_once()
+            self.assertFalse(bridge.exit_verified(dict(self.proxy,socks_host="other.invalid")))
 
     async def test_without_vpn_refuses_before_any_packet(self):
         connections = []
@@ -372,6 +420,18 @@ class NetworkLogicTests(unittest.TestCase):
                 with self.assertRaises(bridge.DirectPathRefused):
                     await bridge.ensure_vpn("10.99.0.1")
         asyncio.run(run())
+
+    def test_virtual_switch_is_not_a_vpn_and_unrecognized_adapter_is_unknown(self):
+        bridge.set_net({"ips":[{"ip":"172.16.0.2","hw":False,"name":"vEthernet (WSL)"},
+                               {"ip":"172.16.0.3","hw":False,"name":"unidentified virtual adapter"}]})
+        self.assertEqual(bridge.classify("172.16.0.2"),"direct")
+        self.assertEqual(bridge.classify("172.16.0.3"),"unknown")
+
+    def test_openai_outside_bridge_is_reported(self):
+        bridge.apply_scan({"ips":[], "openai_leaks":[{"name":"ChatGPT","pid":99999}]})
+        self.assertEqual(bridge.STATE.openai_leaks,["ChatGPT (PID 99999)"])
+        bridge.apply_scan(None)
+        self.assertTrue(bridge.STATE.scan_failed)
 
     def test_leaks_exclude_own_process(self):
         bridge.apply_scan({"ips": [], "leaks": [{"pid": os.getpid(), "name": "python"}, {"pid": 7, "name": "claude"}],
@@ -520,9 +580,17 @@ class AdminPartTests(unittest.TestCase):
         binding.set_hosts_block(False)
         self.assertEqual(self.hosts.read_bytes(), self.OTHER)
 
+    def test_ipv6_hosts_damage_is_detected(self):
+        binding.set_hosts_block(True)
+        self.hosts.write_bytes(self.hosts.read_bytes().replace(b":: chatgpt.com\r\n", b""))
+        self.assertFalse(binding.hosts_block_present())
+
     def test_elevated_main_touches_only_what_is_named(self):
         guard = patch.object(binding, "set_client_guard")
         gguard = patch.object(binding, "set_google_guard")
+        oai = patch.object(binding, "set_openai_guard")
+        openai_mock = oai.start()
+        self.addCleanup(oai.stop)
         guard_mock = guard.start()
         gguard_mock = gguard.start()
         self.addCleanup(guard.stop)
@@ -532,6 +600,7 @@ class AdminPartTests(unittest.TestCase):
         with patch.object(binding, "set_firewall") as fw:
             self.assertEqual(binding.elevated_main([sid, "18080", str(result), "chatgpt=on"]), 0)
             fw.assert_not_called()
+            openai_mock.assert_called_once_with(sid, True)
             guard_mock.assert_not_called()
             gguard_mock.assert_not_called()
         self.assertTrue(binding.hosts_block_present())
@@ -552,6 +621,7 @@ class AdminPartTests(unittest.TestCase):
             self.assertEqual(binding.elevated_main([sid, "18080", str(result), "claude=off", "chatgpt=off", "google=off"]), 0)
         guard_mock.assert_called_with(sid, False)
         gguard_mock.assert_called_with(sid, False)
+        openai_mock.assert_called_with(sid, False)
         self.assertFalse(binding.policy_bound(18080))
         self.assertEqual(self.hosts.read_bytes(), self.OTHER)
 
